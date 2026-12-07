@@ -1,0 +1,61 @@
+{
+  "sensor_id": 131,
+  "lat": -37.82009057,
+  "lon": 144.95758725,
+  "timezone": "Australia/Melbourne",
+  "order": [
+    1,
+    0,
+    0
+  ],
+  "seasonal_order": [
+    1,
+    1,
+    1,
+    24
+  ],
+  "log_scale": true,
+  "exog_cols": [
+    "dow_1",
+    "dow_2",
+    "dow_3",
+    "dow_4",
+    "dow_5",
+    "dow_6"
+  ],
+  "use_weather": false,
+  "train": [
+    "2026-11-01",
+    "2026-11-20"
+  ],
+  "val": [
+    "2026-11-21",
+    "2026-11-25"
+  ],
+  "test": [
+    "2026-11-26",
+    "2026-11-30"
+  ],
+  "scaling": {
+    "temperature_mean": 15.063333333333334,
+    "temperature_std": 3.9310696103148906,
+    "precip_mean": 0.11770833333333333,
+    "precip_std": 0.45268735764514856
+  },
+  "open_hours": [
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20
+  ]
+}
