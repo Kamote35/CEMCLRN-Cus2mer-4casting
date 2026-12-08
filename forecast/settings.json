@@ -1,0 +1,19 @@
+{
+  "_note": "Live settings for the hourly forecast job (forecast/forecast_next_hour.py). Edit these, not models/model_config.json, which the training notebook overwrites.",
+  "device_id": "door-01",
+  "timezone": "Asia/Manila",
+  "default_location": {"lat": 14.5995, "lon": 120.9842},
+  "open_hours": [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+  "horizon_hours": 2,
+  "min_history_hours": 504,
+  "short_history_min_hours": 72,
+  "ingredient": {
+    "name": "ingredient1",
+    "unit": "g",
+    "order_share": 0.40,
+    "amount_per_dish": 150,
+    "placeholder": true
+  },
+  "door_capture_rate": 1.0,
+  "demo_capture_rate": 0.05
+}
