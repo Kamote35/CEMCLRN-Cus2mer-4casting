@@ -1,0 +1,6 @@
+,MAE,RMSE,WAPE_%,80%_coverage
+lag24 (same hour yesterday),52.74,69.9,23.74,
+lag168 (same hour last week),56.17,82.29,25.28,
+weekday x hour average,53.03,76.11,23.87,
+"SARIMAX, no weather",42.19,57.7,18.99,0.857
+"SARIMAX, with weather",42.67,58.64,19.21,

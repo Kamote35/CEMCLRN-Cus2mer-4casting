@@ -1,0 +1,4 @@
+sensor,mean_per_hour,SARIMAX WAPE_%,best baseline WAPE_%,best baseline
+131 King2_T (main),149.8,18.99,23.74,lag24 (same hour yesterday)
+132 King335_T,178.6,16.18,18.5,weekday x hour average
+62 Lat224_T,270.7,11.7,12.31,lag168 (same hour last week)

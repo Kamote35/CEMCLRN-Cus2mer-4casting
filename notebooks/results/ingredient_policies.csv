@@ -1,0 +1,6 @@
+policy,hours short_%,shortfall_% of need,waste_% of need,prepared / needed
+point forecast (no margin),58.57,11.06,7.93,0.97
+upper 60% range (smaller margin),8.57,2.43,32.61,1.3
+upper 80% range (project rule),7.14,1.32,53.22,1.52
+upper 90% range (bigger margin),2.86,0.73,73.27,1.73
+same hour yesterday (baseline),42.86,10.0,13.74,1.04
