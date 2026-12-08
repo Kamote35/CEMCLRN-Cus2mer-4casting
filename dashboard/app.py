@@ -36,6 +36,11 @@ WEATHER = [  # (group, label, colour), groups as in the training notebook
 ]
 
 
+def clock(t) -> str:
+    """'9:05 AM' style time. strftime's %-I (no leading zero) fails on Windows."""
+    return f"{t:%I:%M %p}".lstrip("0")
+
+
 def weather_group(code) -> str | None:
     if pd.isna(code):
         return None
@@ -117,7 +122,7 @@ def forecast_cards(now: pd.Timestamp):
     for col, (_, r) in zip(st.columns(2), fc.iterrows()):
         with col.container(border=True):
             t = r["ts"]
-            st.markdown(f"**{t:%-I:%M %p} to {t + timedelta(hours=1):%-I:%M %p}**")
+            st.markdown(f"**{clock(t)} to {clock(t + timedelta(hours=1))}**")
             a, b = st.columns(2)
             a.metric("Expected customers", f"{r['forecast_count']:.0f}")
             amount = "Closed" if not r["is_open_hour"] else f"{r['prepare_amount']:,.0f} {r['ingredient_unit']}"
@@ -161,7 +166,7 @@ if source().is_sample:
 
 last = source().last_event()
 if last is not None and 7 <= now.hour <= 20 and now - last > timedelta(minutes=45):
-    st.warning(f"No customers counted since {last:%-I:%M %p}. Check that the counter is online.")
+    st.warning(f"No customers counted since {clock(last)}. Check that the counter is online.")
 
 st.subheader("Forecast")
 latest = forecast_cards(now)

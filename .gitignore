@@ -1,1 +1,3 @@
 .streamlit/secrets.toml
+sensor_and_db/secrets.h
+__pycache__/

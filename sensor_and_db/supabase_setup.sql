@@ -187,3 +187,20 @@ left join weather_hourly w
  and w.hour_local = e."Sensing_Date" + make_interval(hours => e."HourDay");
 
 alter view hourly_entries_weather set (security_invoker = on);
+
+-- 8. Table privileges --------------------------------------------------------
+-- Newer Supabase projects do not grant API roles access to new tables, so the
+-- policies above have no effect until these run. Each grant is still limited by
+-- row-level security. Without them the forecast job gets "permission denied" (403).
+grant usage on schema public to anon, authenticated, service_role;
+
+-- Forecast job (service-role key): read door data, write forecasts and weather
+grant select, insert, update, delete on door_events, devices, forecasts, weather_hourly to service_role;
+grant select on hourly_entries, hourly_entries_weather to service_role;
+grant usage, select on all sequences in schema public to service_role;
+
+-- ESP32 (publishable key): add door events only
+grant insert on door_events to anon;
+
+-- Signed-in dashboard users: read forecasts and weather
+grant select on forecasts, weather_hourly to authenticated;
