@@ -38,6 +38,7 @@ alter table devices enable row level security;     -- no anon policy: the device
 -- * Direction_1 = entries ('in'), Direction_2 = exits ('out').
 -- * ID copies the dataset's pattern: Location_ID, HourDay, then YYYYMMDD
 --   (e.g. location 1, hour 10, 2026-12-01 -> 11020261201).
+drop view if exists hourly_entries_weather;   -- depends on hourly_entries; rebuilt in section 7
 drop view if exists hourly_entries;
  
 create view hourly_entries as
@@ -89,3 +90,100 @@ alter view hourly_entries set (security_invoker = on);
 -- on conflict (device_id) do update
 --   set location_id = excluded.location_id, location = excluded.location;
  
+-- 5. Hourly forecasts written by the forecast job ------------------------------
+-- Filled once an hour by forecast/forecast_next_hour.py (GitHub Actions), which
+-- connects with the service-role key. The service role skips row-level security,
+-- so no insert/update policy is needed, and the device's anon key cannot write here.
+-- One row per device and forecast hour; a later run replaces an earlier one.
+create table if not exists forecasts (
+  device_id                text        not null,
+  target_hour              timestamptz not null,   -- start of the forecast hour
+  target_hour_local        timestamp   not null,   -- same hour in Asia/Manila time
+  horizon_hours            integer     not null,   -- 1 = the hour in progress, 2 = the next one
+  issued_at                timestamptz not null default now(),
+  method                   text        not null
+    check (method in ('sarimax', 'sarimax_short_history', 'demo_melbourne')),
+  is_demo                  boolean     not null,   -- true: Melbourne replay, not your door
+  low_confidence           boolean     not null,   -- true: demo, short history
+  history_hours            integer     not null,   -- door hours available to the model
+  last_observed_hour_local timestamp,
+  is_open_hour             boolean     not null,
+  forecast_count           real        not null,   -- expected entries in the hour
+  lo80                     real        not null,   -- 80% range, lower end
+  hi80                     real        not null,   -- 80% range, upper end
+  ingredient               text,
+  ingredient_unit          text,
+  prepare_amount           real,                   -- "prepare this much", from hi80
+  ingredient_placeholder   boolean     not null default true,
+  temperature_c            real,                   -- Open-Meteo forecast for the hour
+  precipitation_mm         real,
+  weather_code             integer,
+  params_source            text,                   -- where the model parameters came from
+  model_version            text,
+  note                     text,
+  primary key (device_id, target_hour)
+);
+
+create index if not exists forecasts_target_hour_idx on forecasts (target_hour desc);
+
+alter table forecasts enable row level security;
+
+-- Signed-in dashboard users may read forecasts. Nobody but the service role can write.
+drop policy if exists "signed-in users can read forecasts" on forecasts;
+create policy "signed-in users can read forecasts"
+  on forecasts for select
+  to authenticated
+  using (true);
+
+-- If the dashboard will read with the public (anon) key instead of a login, run this too.
+-- Forecasts then become readable by anyone who has that key, including the ESP32's.
+-- drop policy if exists "anyone can read forecasts" on forecasts;
+-- create policy "anyone can read forecasts"
+--   on forecasts for select
+--   to anon
+--   using (true);
+
+-- 6. Hourly weather at each counter, from Open-Meteo ----------------------------
+-- Filled by the same hourly job (service-role key): every run saves the last 2 days
+-- and the next 2 days, so a missed run is filled in later. Run the workflow once with
+-- "backfill weather" ticked to fill everything since the counter's first event.
+-- Past hours are replaced by newer values on each run; is_forecast marks hours that
+-- were still in the future when they were saved.
+create table if not exists weather_hourly (
+  device_id        text      not null,
+  hour_local       timestamp not null,          -- start of the hour, Asia/Manila time
+  temperature_c    real,                        -- Open-Meteo temperature_2m
+  precipitation_mm real,                        -- Open-Meteo precipitation
+  weather_code     integer,                     -- WMO weather code
+  is_forecast      boolean   not null,
+  source           text      not null,          -- 'open-meteo forecast' or 'open-meteo archive'
+  lat              double precision,
+  lon              double precision,
+  fetched_at       timestamptz not null default now(),
+  primary key (device_id, hour_local)
+);
+
+alter table weather_hourly enable row level security;
+
+drop policy if exists "signed-in users can read weather" on weather_hourly;
+create policy "signed-in users can read weather"
+  on weather_hourly for select
+  to authenticated
+  using (true);
+
+-- 7. Hourly counts with their weather, for retraining on door data -------------
+-- Same rows and columns as hourly_entries, plus the notebook's weather columns.
+drop view if exists hourly_entries_weather;
+
+create view hourly_entries_weather as
+select
+  e.*,
+  w.temperature_c    as temperature_2m,
+  w.precipitation_mm as precipitation,
+  w.weather_code
+from hourly_entries e
+left join weather_hourly w
+  on w.device_id = e."Sensor_Name"
+ and w.hour_local = e."Sensing_Date" + make_interval(hours => e."HourDay");
+
+alter view hourly_entries_weather set (security_invoker = on);

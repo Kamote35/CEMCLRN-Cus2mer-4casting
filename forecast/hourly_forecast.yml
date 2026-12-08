@@ -1,0 +1,55 @@
+name: Hourly forecast
+
+# Runs at 5 minutes past every hour (UTC; Manila is UTC+8, so it is also :05 local).
+# GitHub may start scheduled runs a few minutes late when it is busy.
+# Scheduled runs only happen on the default branch, and GitHub pauses them
+# after 60 days without commits in a public repository.
+on:
+  schedule:
+    - cron: "5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print the forecast without writing to Supabase"
+        type: boolean
+        default: false
+      backfill_weather:
+        description: "Also save the weather for every hour since the counter's first event"
+        type: boolean
+        default: false
+
+concurrency:
+  group: hourly-forecast
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: forecast/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r forecast/requirements.txt
+
+      - name: Forecast the next hours and save them and the weather to Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          DEVICE_ID: ${{ vars.DEVICE_ID }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          BACKFILL_WEATHER: ${{ inputs.backfill_weather }}
+        run: |
+          args=""
+          if [ "$DRY_RUN" = "true" ]; then args="$args --dry-run"; fi
+          if [ "$BACKFILL_WEATHER" = "true" ]; then args="$args --backfill-weather"; fi
+          python forecast/forecast_next_hour.py $args

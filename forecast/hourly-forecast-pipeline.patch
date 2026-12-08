@@ -1,0 +1,685 @@
+From 08ecd47959efc4de8e10d1178fc3be6117ad120b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 13:34:30 +0000
+Subject: [PATCH] Add hourly forecast job, forecasts table and door-data loader
+
+- forecast/forecast_next_hour.py: reads the hourly_entries view, applies the
+  saved SARIMAX parameters (no re-fit), fetches Open-Meteo weather and upserts
+  the hour in progress and the next hour into forecasts. Falls back to a short-
+  history mode and a clearly flagged Melbourne demo when door data is thin.
+- .github/workflows/hourly_forecast.yml: runs it at :05 every hour.
+- sensor_and_db/supabase_setup.sql: forecasts table with RLS (service role writes).
+- models/sarimax_melbourne_params.json: fitted parameters (reproduces the saved
+  test predictions).
+- Notebook section 13: replace door_events_to_hourly with load_door_hourly,
+  which reads the hourly_entries view.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019EqZwve4jffhJRNJ4Uzy8x
+---
+ .github/workflows/hourly_forecast.yml    |  50 ++++
+ forecast/README.md                       |  38 +++
+ forecast/forecast_next_hour.py           | 353 +++++++++++++++++++++++
+ forecast/requirements.txt                |   6 +
+ forecast/settings.json                   |  19 ++
+ models/sarimax_melbourne_params.json     |  12 +
+ notebooks/CEMCLRN_model_trainingv3.ipynb |  51 +++-
+ sensor_and_db/supabase_setup.sql         |  54 +++-
+ 8 files changed, 574 insertions(+), 9 deletions(-)
+ create mode 100644 .github/workflows/hourly_forecast.yml
+ create mode 100644 forecast/README.md
+ create mode 100644 forecast/forecast_next_hour.py
+ create mode 100644 forecast/requirements.txt
+ create mode 100644 forecast/settings.json
+ create mode 100644 models/sarimax_melbourne_params.json
+
+diff --git a/.github/workflows/hourly_forecast.yml b/.github/workflows/hourly_forecast.yml
+new file mode 100644
+index 0000000..329bf15
+--- /dev/null
++++ b/.github/workflows/hourly_forecast.yml
+@@ -0,0 +1,50 @@
++name: Hourly forecast
++
++# Runs at 5 minutes past every hour (UTC; Manila is UTC+8, so it is also :05 local).
++# GitHub may start scheduled runs a few minutes late when it is busy.
++# Scheduled runs only happen on the default branch, and GitHub pauses them
++# after 60 days without commits in a public repository.
++on:
++  schedule:
++    - cron: "5 * * * *"
++  workflow_dispatch:
++    inputs:
++      dry_run:
++        description: "Print the forecast without writing to Supabase"
++        type: boolean
++        default: false
++
++concurrency:
++  group: hourly-forecast
++  cancel-in-progress: false
++
++permissions:
++  contents: read
++
++jobs:
++  forecast:
++    runs-on: ubuntu-latest
++    timeout-minutes: 15
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.13"
++          cache: pip
++          cache-dependency-path: forecast/requirements.txt
++
++      - name: Install dependencies
++        run: pip install -r forecast/requirements.txt
++
++      - name: Forecast the next hours and save them to Supabase
++        env:
++          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
++          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
++          DEVICE_ID: ${{ vars.DEVICE_ID }}
++        run: |
++          if [ "${{ inputs.dry_run }}" = "true" ]; then
++            python forecast/forecast_next_hour.py --dry-run
++          else
++            python forecast/forecast_next_hour.py
++          fi
+diff --git a/forecast/README.md b/forecast/README.md
+new file mode 100644
+index 0000000..d035b6d
+--- /dev/null
++++ b/forecast/README.md
+@@ -0,0 +1,38 @@
++# Hourly forecast job
++
++`forecast_next_hour.py` runs every hour on GitHub Actions (`.github/workflows/hourly_forecast.yml`).
++It reads the door's hourly entries from the Supabase view `hourly_entries`, applies the saved
++SARIMAX parameters (`models/sarimax_melbourne_params.json` + `models/model_config.json`) without
++re-fitting, and saves the forecast for the hour in progress and the next hour to the `forecasts` table.
++
++## One-time setup
++
++1. Run `sensor_and_db/supabase_setup.sql` again in the Supabase SQL editor. It adds the `forecasts` table.
++2. In GitHub, go to **Settings > Secrets and variables > Actions** and add two repository secrets:
++   - `SUPABASE_URL`: your project URL, e.g. `https://xxxx.supabase.co`
++   - `SUPABASE_SERVICE_ROLE_KEY`: Supabase > Project Settings > API Keys > the **secret** (service-role) key.
++     Never put this key in the ESP32 sketch, the dashboard or any file in the repo.
++3. Optional: add a repository **variable** `DEVICE_ID` if your counter is not `door-01`.
++4. Open **Actions > Hourly forecast > Run workflow** once to check it (tick "dry run" to only print).
++
++## What the rows mean
++
++| `method` | When | Use it for |
++|---|---|---|
++| `sarimax` | 3+ weeks (504 h) of door counts | the real forecast |
++| `sarimax_short_history` | 72 to 503 h | a rough forecast; `low_confidence` is true |
++| `demo_melbourne` | under 72 h | a demo only: Melbourne foot traffic x 0.05, same weekday and hour; `is_demo` is true |
++
++The parameters were fitted on Melbourne sensor 131 until you retrain on door data (notebook section 13),
++so every row also says `params_source`.
++
++`prepare_amount` = upper end of the 80% range x `order_share` x `amount_per_dish` from `settings.json`.
++Those two numbers are placeholders (`ingredient_placeholder` is true) until the restaurant supplies real ones.
++
++## Running it yourself
++
++```bash
++pip install -r forecast/requirements.txt
++SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... python forecast/forecast_next_hour.py --dry-run
++python forecast/forecast_next_hour.py --history-csv hourly_entries.csv --dry-run   # offline, from a CSV export
++```
+diff --git a/forecast/forecast_next_hour.py b/forecast/forecast_next_hour.py
+new file mode 100644
+index 0000000..6b57c9e
+--- /dev/null
++++ b/forecast/forecast_next_hour.py
+@@ -0,0 +1,353 @@
++#!/usr/bin/env python3
++"""Hourly "prepare this much" forecast for the CEMCLRN door counter.
++
++Runs once an hour (see .github/workflows/hourly_forecast.yml). Each run:
++
++1. reads the door's hourly counts from the Supabase `hourly_entries` view
++   (Direction_1 = entries, Asia/Manila local time),
++2. fetches the weather for the hours being forecast from the Open-Meteo forecast API,
++3. applies the saved SARIMAX parameters (models/sarimax_melbourne_params.json and
++   models/model_config.json) to the history, the same way `suggest_next_hour` in the
++   training notebook does: no re-fitting, only the Kalman filter with fixed parameters,
++4. upserts one row per forecast hour into the Supabase `forecasts` table.
++
++It forecasts the hour that is in progress (1 hour ahead of the last completed hour)
++and the hour after it (2 hours ahead). The next run replaces the 2-hours-ahead row
++with a fresher 1-hour-ahead one.
++
++How much door history decides the method, and every row says which one it used:
++
++* `sarimax`               at least `min_history_hours` (3 weeks) of door counts.
++* `sarimax_short_history` at least `short_history_min_hours`; works, but the range is wide
++                          and the daily pattern is still being learned. `low_confidence` is true.
++* `demo_melbourne`        too little door data: replays the Melbourne sensor the model was
++                          trained on (same weekday and hour) and scales it by `demo_capture_rate`.
++                          `is_demo` is true, and the dashboard should label it as a demo.
++
++Until the model is retrained on door data, the parameters come from Melbourne foot
++traffic, so even `sarimax` rows carry `params_source` = the Melbourne training run.
++
++Environment variables:
++  SUPABASE_URL                e.g. https://xxxx.supabase.co
++  SUPABASE_SERVICE_ROLE_KEY   service-role / secret key (writes to `forecasts`, reads the view)
++  DEVICE_ID                   optional, overrides settings.json
++
++Usage:
++  python forecast/forecast_next_hour.py              # normal hourly run
++  python forecast/forecast_next_hour.py --dry-run    # print the rows, write nothing
++  python forecast/forecast_next_hour.py --history-csv hourly.csv --dry-run
++      # offline test: a CSV exported from hourly_entries instead of Supabase
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import sys
++import warnings
++from datetime import datetime, timezone
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++import requests
++from statsmodels.tsa.statespace.sarimax import SARIMAX
++
++warnings.filterwarnings("ignore")
++
++ROOT = Path(__file__).resolve().parents[1]
++CONFIG_PATH = ROOT / "models" / "model_config.json"
++PARAMS_PATH = ROOT / "models" / "sarimax_melbourne_params.json"
++SETTINGS_PATH = ROOT / "forecast" / "settings.json"
++DEMO_SERIES_PATH = ROOT / "data" / "processed" / "melbourne_features.parquet"
++
++OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
++PAGE_SIZE = 1000          # Supabase returns at most 1000 rows per request by default
++ALPHA = 0.2               # 80% range, as in the notebook
++
++# Same grouping and merge chain as the training notebook (sections 4 and 5).
++MERGE_TO = {"thunderstorm": "heavy_rain", "heavy_rain": "light_rain",
++            "light_rain": "overcast_fog", "overcast_fog": "clear", "other": "clear"}
++
++
++def weather_group(code: int) -> str:
++    if code <= 2:                                    return "clear"
++    if code in (3, 45, 48):                          return "overcast_fog"
++    if 51 <= code <= 57 or code in (61, 80):         return "light_rain"
++    if code in (63, 65, 81, 82) or 66 <= code <= 67: return "heavy_rain"
++    if code >= 95:                                   return "thunderstorm"
++    return "other"
++
++
++# --------------------------------------------------------------------------- Supabase
++def supabase_headers(key: str) -> dict:
++    h = {"apikey": key, "Content-Type": "application/json"}
++    if key.startswith("eyJ"):          # legacy JWT keys also go in Authorization
++        h["Authorization"] = f"Bearer {key}"
++    return h
++
++
++def fetch_hourly_entries(url: str, key: str, device_id: str) -> pd.DataFrame:
++    """All rows of the hourly_entries view for one device, oldest first."""
++    rows, offset = [], 0
++    while True:
++        r = requests.get(f"{url}/rest/v1/hourly_entries", headers=supabase_headers(key), params={
++            "select": "Sensor_Name,Sensing_Date,HourDay,Direction_1,Location",
++            "Sensor_Name": f"eq.{device_id}",
++            "order": "Sensing_Date.asc,HourDay.asc",
++            "limit": PAGE_SIZE, "offset": offset,
++        }, timeout=60)
++        r.raise_for_status()
++        batch = r.json()
++        if not batch:
++            break
++        rows += batch
++        offset += len(batch)
++    return pd.DataFrame(rows, columns=["Sensor_Name", "Sensing_Date", "HourDay", "Direction_1", "Location"])
++
++
++def upsert_forecasts(url: str, key: str, rows: list[dict]) -> None:
++    r = requests.post(f"{url}/rest/v1/forecasts", params={"on_conflict": "device_id,target_hour"},
++                      headers={**supabase_headers(key), "Prefer": "resolution=merge-duplicates,return=minimal"},
++                      data=json.dumps(rows), timeout=60)
++    if r.status_code >= 300:
++        raise RuntimeError(f"upsert into forecasts failed: HTTP {r.status_code} {r.text[:500]}")
++
++
++def hourly_view_to_series(df: pd.DataFrame) -> pd.Series:
++    """hourly_entries rows -> entries per local hour (naive Asia/Manila timestamps, hourly freq).
++
++    Replaces the notebook's old door_events_to_hourly: the view already groups by hour
++    in Manila time and fills hours with no crossings with 0.
++    """
++    if df.empty:
++        return pd.Series(dtype=float, name="count")
++    ts = pd.to_datetime(df["Sensing_Date"]) + pd.to_timedelta(df["HourDay"].astype(int), unit="h")
++    s = pd.Series(pd.to_numeric(df["Direction_1"], errors="coerce").to_numpy(dtype=float),
++                  index=pd.DatetimeIndex(ts), name="count")
++    s = s.groupby(level=0).sum(min_count=1).sort_index()
++    s = s.reindex(pd.date_range(s.index.min(), s.index.max(), freq="h"))   # gaps stay NaN (= missing)
++    s.index.name = "ts"
++    return s
++
++
++def location_from_view(df: pd.DataFrame, settings: dict) -> tuple[float, float]:
++    loc = df["Location"].dropna() if "Location" in df else pd.Series(dtype=str)
++    if len(loc):
++        try:
++            lat, lon = (float(x) for x in str(loc.iloc[-1]).split(","))
++            return lat, lon
++        except ValueError:
++            pass
++    return settings["default_location"]["lat"], settings["default_location"]["lon"]
++
++
++# --------------------------------------------------------------------------- weather
++def fetch_weather(lat: float, lon: float, tz: str, past_days: int = 0) -> pd.DataFrame:
++    r = requests.get(OPEN_METEO_URL, params={
++        "latitude": lat, "longitude": lon, "timezone": tz,
++        "hourly": "temperature_2m,precipitation,weather_code",
++        "past_days": int(min(max(past_days, 0), 92)), "forecast_days": 2,
++    }, timeout=60)
++    r.raise_for_status()
++    w = pd.DataFrame(r.json()["hourly"])
++    w["ts"] = pd.to_datetime(w.pop("time"))
++    return w.set_index("ts")
++
++
++def exog_frame(index: pd.DatetimeIndex, cols: list[str], cfg: dict, weather: pd.DataFrame | None) -> pd.DataFrame:
++    """Build the model's exogenous columns, in the saved order, for the given local hours."""
++    x = pd.DataFrame(index=index)
++    for c in cols:
++        if c.startswith("dow_"):
++            x[c] = (index.dayofweek == int(c.split("_")[1])).astype(float)
++    need_wx = [c for c in cols if not c.startswith("dow_")]
++    if need_wx:
++        if weather is None:
++            raise RuntimeError("the model uses weather columns but no weather data is available")
++        w = weather.reindex(index)
++        if w[["temperature_2m", "precipitation", "weather_code"]].isna().any().any():
++            raise RuntimeError("weather is missing for some of the hours the model needs")
++        sc = cfg["scaling"]
++        x["temp_z"] = (w["temperature_2m"] - sc["temperature_mean"]) / (sc["temperature_std"] or 1.0)
++        x["precip_z"] = (w["precipitation"] - sc["precip_mean"]) / (sc["precip_std"] or 1.0)
++        wx_cols = [c for c in cols if c.startswith("wx_")]
++        cats = []
++        for code in w["weather_code"].astype(int):
++            cat = weather_group(code)
++            while cat != "clear" and f"wx_{cat}" not in wx_cols:   # merged rare categories
++                cat = MERGE_TO[cat]
++            cats.append(cat)
++        for c in wx_cols:
++            x[c] = (np.array(cats) == c[3:]).astype(float)
++    return x[cols].astype(float)
++
++
++# --------------------------------------------------------------------------- model
++def apply_saved_model(history: pd.Series, hist_exog: pd.DataFrame | None, fut_exog: pd.DataFrame | None,
++                      cfg: dict, params: dict, steps: int) -> pd.DataFrame:
++    """Same as the notebook's suggest_next_hour: fixed parameters, no re-fitting."""
++    use_log = bool(cfg["log_scale"])
++    y = np.log1p(history.astype(float)) if use_log else history.astype(float)
++    m = SARIMAX(y, exog=hist_exog, order=tuple(cfg["order"]), seasonal_order=tuple(cfg["seasonal_order"]),
++                enforce_stationarity=False, enforce_invertibility=False)
++    missing = [n for n in m.param_names if n not in params]
++    if missing:
++        raise RuntimeError(f"saved parameters do not match model_config.json; missing: {missing}")
++    res = m.smooth([params[n] for n in m.param_names])
++    fc = res.get_forecast(steps=steps, exog=fut_exog)
++    ci = fc.conf_int(alpha=ALPHA)
++    back = (lambda v: np.expm1(v)) if use_log else (lambda v: v)
++    return pd.DataFrame({
++        "mean": np.clip(back(np.asarray(fc.predicted_mean)), 0, None),
++        "lo80": np.clip(back(np.asarray(ci.iloc[:, 0])), 0, None),
++        "hi80": np.clip(back(np.asarray(ci.iloc[:, 1])), 0, None),
++    })
++
++
++def demo_forecast(targets: pd.DatetimeIndex, cfg: dict, params: dict) -> pd.DataFrame:
++    """Replay the Melbourne training sensor at the same weekday and hour as the first target."""
++    d = pd.read_parquet(DEMO_SERIES_PATH)
++    d = d.asfreq("h")
++    cols = cfg["exog_cols"]
++    steps = len(targets)
++    first = targets[0]
++    last_start = d.index[-steps]          # leave room for all steps inside the data
++    cand = d.index[(d.index.dayofweek == first.dayofweek) & (d.index.hour == first.hour) & (d.index <= last_start)]
++    start = cand[-1]
++    hist = d.loc[: start - pd.Timedelta(hours=1)]
++    fut = d.loc[start: start + pd.Timedelta(hours=steps - 1)]
++    out = apply_saved_model(hist["count"], hist[cols] if cols else None, fut[cols] if cols else None,
++                            cfg, params, steps)
++    out["demo_source_hour"] = [f"{t:%Y-%m-%d %H:%M}" for t in fut.index]
++    return out
++
++
++# --------------------------------------------------------------------------- main
++def run(args) -> list[dict]:
++    cfg = json.loads(CONFIG_PATH.read_text())
++    params = json.loads(PARAMS_PATH.read_text())
++    settings = json.loads(SETTINGS_PATH.read_text())
++    device_id = os.environ.get("DEVICE_ID") or settings["device_id"]
++    tz = settings["timezone"]
++    steps = int(settings["horizon_hours"])
++    cols = list(cfg["exog_cols"])
++    url = os.environ.get("SUPABASE_URL", "").rstrip("/")
++    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
++
++    # 1. door history
++    if args.history_csv:
++        view = pd.read_csv(args.history_csv)
++        view = view[view["Sensor_Name"] == device_id] if "Sensor_Name" in view else view
++    else:
++        if not url or not key:
++            sys.exit("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set (or use --history-csv)")
++        view = fetch_hourly_entries(url, key, device_id)
++    history = hourly_view_to_series(view)
++
++    now_local = pd.Timestamp(datetime.now(timezone.utc)).tz_convert(tz).tz_localize(None).floor("h")
++    if args.now:
++        now_local = pd.Timestamp(args.now).floor("h")
++    history = history.loc[: now_local - pd.Timedelta(hours=1)]            # completed hours only
++    last_obs = history.index.max() if len(history) else now_local - pd.Timedelta(hours=1)
++    targets = pd.date_range(last_obs + pd.Timedelta(hours=1), periods=steps, freq="h")
++    n_hours = int(history.notna().sum())
++
++    if n_hours >= settings["min_history_hours"]:
++        method = "sarimax"
++    elif n_hours >= settings["short_history_min_hours"]:
++        method = "sarimax_short_history"
++    else:
++        method = "demo_melbourne"
++
++    # 2. weather (for the model if it uses weather, and always for the dashboard)
++    lat, lon = location_from_view(view, settings)
++    weather, weather_error = None, None
++    uses_weather = any(not c.startswith("dow_") for c in cols)
++    try:
++        past_days = (int(np.ceil(len(history) / 24)) + 1) if (uses_weather and method != "demo_melbourne") else 0
++        weather = fetch_weather(lat, lon, tz, past_days)
++    except Exception as e:                       # weather is optional unless the model needs it
++        weather_error = f"{type(e).__name__}: {e}"
++        print(f"warning: weather fetch failed ({weather_error})", file=sys.stderr)
++
++    if weather_error and uses_weather and method != "demo_melbourne":
++        raise RuntimeError(f"model needs weather but the fetch failed: {weather_error}")
++
++    # 3. forecast
++    note = []
++    if method == "demo_melbourne":
++        out = demo_forecast(targets, cfg, params)
++        scale = float(settings["demo_capture_rate"])
++        note.append(f"DEMO: only {n_hours} h of door data (need {settings['short_history_min_hours']}+). "
++                    f"Melbourne sensor {cfg['sensor_id']} pedestrians x {scale} capture rate, same weekday and hour.")
++    else:
++        hist = history.asfreq("h")
++        if uses_weather:
++            covered = hist.index.intersection(weather.index) if weather is not None else hist.index[:0]
++            hist = hist.loc[covered.min():] if len(covered) else hist
++        hist_exog = exog_frame(hist.index, cols, cfg, weather) if cols else None
++        fut_exog = exog_frame(targets, cols, cfg, weather) if cols else None
++        out = apply_saved_model(hist, hist_exog, fut_exog, cfg, params, steps)
++        scale = float(settings["door_capture_rate"])
++        if method == "sarimax_short_history":
++            note.append(f"Short history: {n_hours} h of door data; full confidence after "
++                        f"{settings['min_history_hours']} h.")
++    note.append(f"Parameters trained on {cfg['timezone']} sensor {cfg['sensor_id']} "
++                f"({cfg['train'][0]} to {cfg['val'][1]}); retrain on door data when ready.")
++
++    ing = settings["ingredient"]
++    issued = datetime.now(timezone.utc).isoformat(timespec="seconds")
++    model_version = (f"sarimax{tuple(cfg['order'])}x{tuple(cfg['seasonal_order'])}"
++                     f"|{cfg['timezone']}#{cfg['sensor_id']}|{cfg['train'][0]}..{cfg['val'][1]}")
++    rows = []
++    for i, t in enumerate(targets):
++        mean, lo, hi = (float(out.iloc[i][k]) * scale for k in ("mean", "lo80", "hi80"))
++        w = weather.loc[t] if weather is not None and t in weather.index else None
++        rows.append({
++            "device_id": device_id,
++            "target_hour": t.tz_localize(tz).isoformat(),
++            "target_hour_local": t.isoformat(),
++            "horizon_hours": i + 1,
++            "issued_at": issued,
++            "method": method,
++            "is_demo": method == "demo_melbourne",
++            "low_confidence": method != "sarimax",
++            "history_hours": n_hours,
++            "last_observed_hour_local": last_obs.isoformat() if n_hours else None,
++            "is_open_hour": int(t.hour) in settings["open_hours"],
++            "forecast_count": round(mean, 2),
++            "lo80": round(lo, 2),
++            "hi80": round(hi, 2),
++            "ingredient": ing["name"],
++            "ingredient_unit": ing["unit"],
++            "prepare_amount": round(hi * float(ing["order_share"]) * float(ing["amount_per_dish"]), 1),
++            "ingredient_placeholder": bool(ing.get("placeholder", False)),
++            "temperature_c": None if w is None else float(w["temperature_2m"]),
++            "precipitation_mm": None if w is None else float(w["precipitation"]),
++            "weather_code": None if w is None or pd.isna(w["weather_code"]) else int(w["weather_code"]),
++            "params_source": f"{cfg['timezone']} sensor {cfg['sensor_id']}",
++            "model_version": model_version,
++            "note": " ".join(note),
++        })
++
++    if args.dry_run:
++        print(json.dumps(rows, indent=2))
++    else:
++        upsert_forecasts(url, key, rows)
++        for r in rows:
++            print(f"{r['target_hour_local']}  {r['method']:<22} count={r['forecast_count']:.1f} "
++                  f"(80%: {r['lo80']:.1f}-{r['hi80']:.1f})  prepare={r['prepare_amount']:.0f}{r['ingredient_unit']}")
++    return rows
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    p.add_argument("--dry-run", action="store_true", help="print the rows instead of writing them")
++    p.add_argument("--history-csv", help="CSV export of hourly_entries to use instead of Supabase")
++    p.add_argument("--now", help="pretend the local time is this (e.g. '2026-12-08 11:05'), for testing")
++    run(p.parse_args())
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/forecast/requirements.txt b/forecast/requirements.txt
+new file mode 100644
+index 0000000..e55a341
+--- /dev/null
++++ b/forecast/requirements.txt
+@@ -0,0 +1,6 @@
++numpy==2.5.5
++pandas==3.1.2
++pyarrow==26.0.1
++requests==2.34.2
++scipy==1.18.1
++statsmodels==0.15.0
+diff --git a/forecast/settings.json b/forecast/settings.json
+new file mode 100644
+index 0000000..413fb32
+--- /dev/null
++++ b/forecast/settings.json
+@@ -0,0 +1,19 @@
++{
++  "_note": "Live settings for the hourly forecast job (forecast/forecast_next_hour.py). Edit these, not models/model_config.json, which the training notebook overwrites.",
++  "device_id": "door-01",
++  "timezone": "Asia/Manila",
++  "default_location": {"lat": 14.5995, "lon": 120.9842},
++  "open_hours": [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
++  "horizon_hours": 2,
++  "min_history_hours": 504,
++  "short_history_min_hours": 72,
++  "ingredient": {
++    "name": "ingredient1",
++    "unit": "g",
++    "order_share": 0.40,
++    "amount_per_dish": 150,
++    "placeholder": true
++  },
++  "door_capture_rate": 1.0,
++  "demo_capture_rate": 0.05
++}
+diff --git a/models/sarimax_melbourne_params.json b/models/sarimax_melbourne_params.json
+new file mode 100644
+index 0000000..010481c
+--- /dev/null
++++ b/models/sarimax_melbourne_params.json
+@@ -0,0 +1,12 @@
++{
++  "dow_1": -0.012453946320145104,
++  "dow_2": 0.11250821407945406,
++  "dow_3": -0.004597647843943813,
++  "dow_4": -0.003914433941091963,
++  "dow_5": 0.0888194329619974,
++  "dow_6": 0.11729714409028591,
++  "ar.L1": 0.7674849150199552,
++  "ar.S.L24": 0.20147760196035544,
++  "ma.S.L24": -1.0000346175708261,
++  "sigma2": 0.1177085473167262
++}
+\ No newline at end of file
+diff --git a/notebooks/CEMCLRN_model_trainingv3.ipynb b/notebooks/CEMCLRN_model_trainingv3.ipynb
+index 2e1f710..4ebdd54 100644
+--- a/notebooks/CEMCLRN_model_trainingv3.ipynb
++++ b/notebooks/CEMCLRN_model_trainingv3.ipynb
+@@ -969,7 +969,13 @@
+    "source": [
+     "## 13. Next step: retrain on your own door data\n",
+     "\n",
+-    "Once the door counter has collected about four weeks of events, turn them into the same hourly table and run sections 3 to 12 again with it in place of the Melbourne series (use your establishment's coordinates, `Asia/Manila`, and the new date ranges). Mark offline hours as missing, not zero."
++    "Once the door counter has collected about four weeks of events, load its hourly counts with `load_door_hourly` below and run sections 3 to 12 again with it in place of the Melbourne series (use your establishment's coordinates, `Asia/Manila`, and the new date ranges).\n",
++    "\n",
++    "The counts come from the Supabase view `hourly_entries`, which already groups the door events by hour in Philippine time and fills hours with no crossings with 0. `Direction_1` is entries, the number the model forecasts. Hours when the counter was offline should be marked missing, not zero: until the ESP32 reports that it was online, check for long runs of zeros during opening hours and set them to `NaN` before training.\n",
++    "\n",
++    "Reading the view needs the **service-role key** (Supabase > Project Settings > API), because row-level security blocks the device's public key. Never paste that key into a cell you save or share: the cell below asks for it. You can also export `hourly_entries` as CSV from the Supabase table editor and pass `csv_path=` instead.\n",
++    "\n",
++    "The hourly forecast job in `forecast/forecast_next_hour.py` reads the same view the same way."
+    ]
+   },
+   {
+@@ -979,13 +985,42 @@
+    "metadata": {},
+    "outputs": [],
+    "source": [
+-    "def door_events_to_hourly(ev, tz=\"Asia/Manila\"):\n",
+-    "    \"\"\"ev: DataFrame with columns event_id, direction ('in'/'out'), timestamp (ISO 8601 with offset).\n",
+-    "    Returns hourly entry counts in local time, same shape as `series` above.\"\"\"\n",
+-    "    ev = ev.drop_duplicates(\"event_id\").copy()                      # retried uploads\n",
+-    "    ev[\"ts\"] = pd.to_datetime(ev[\"timestamp\"], utc=True).dt.tz_convert(tz).dt.tz_localize(None)\n",
+-    "    entries = ev[ev[\"direction\"] == \"in\"].set_index(\"ts\")\n",
+-    "    return entries.resample(\"h\").size().rename(\"count\").to_frame()"
++    "import getpass\n",
++    "\n",
++    "def load_door_hourly(device_id=\"door-01\", supabase_url=None, key=None, csv_path=None):\n",
++    "    \"\"\"Hourly door entries from the Supabase hourly_entries view (or a CSV export of it).\n",
++    "    Returns a DataFrame with one column, count, indexed by local Asia/Manila hour, same shape as `series` above.\"\"\"\n",
++    "    if csv_path:\n",
++    "        rows = pd.read_csv(csv_path)\n",
++    "    else:\n",
++    "        supabase_url = (supabase_url or input(\"Supabase URL (https://xxxx.supabase.co): \")).rstrip(\"/\")\n",
++    "        key = key or getpass.getpass(\"Supabase service-role key: \")\n",
++    "        headers = {\"apikey\": key}\n",
++    "        if key.startswith(\"eyJ\"):\n",
++    "            headers[\"Authorization\"] = f\"Bearer {key}\"\n",
++    "        rows, offset = [], 0\n",
++    "        while True:                       # Supabase returns at most 1000 rows per request\n",
++    "            r = requests.get(f\"{supabase_url}/rest/v1/hourly_entries\", headers=headers, params={\n",
++    "                \"select\": \"Sensor_Name,Sensing_Date,HourDay,Direction_1\",\n",
++    "                \"Sensor_Name\": f\"eq.{device_id}\", \"order\": \"Sensing_Date.asc,HourDay.asc\",\n",
++    "                \"limit\": 1000, \"offset\": offset}, timeout=60)\n",
++    "            r.raise_for_status()\n",
++    "            batch = r.json()\n",
++    "            if not batch:\n",
++    "                break\n",
++    "            rows += batch\n",
++    "            offset += len(batch)\n",
++    "        rows = pd.DataFrame(rows)\n",
++    "    rows = rows[rows[\"Sensor_Name\"] == device_id]\n",
++    "    ts = pd.to_datetime(rows[\"Sensing_Date\"]) + pd.to_timedelta(rows[\"HourDay\"].astype(int), unit=\"h\")\n",
++    "    s = pd.Series(rows[\"Direction_1\"].astype(float).to_numpy(), index=pd.DatetimeIndex(ts), name=\"count\")\n",
++    "    s = s.groupby(level=0).sum().sort_index()\n",
++    "    s = s.reindex(pd.date_range(s.index.min(), s.index.max(), freq=\"h\"))   # any gap stays NaN (missing)\n",
++    "    s.index.name = \"ts\"\n",
++    "    return s.to_frame()\n",
++    "\n",
++    "# door = load_door_hourly(\"door-01\")\n",
++    "# door[\"count\"].plot(figsize=(13, 3), title=\"Door entries per hour\")"
+    ]
+   }
+  ],
+diff --git a/sensor_and_db/supabase_setup.sql b/sensor_and_db/supabase_setup.sql
+index 7a09a69..9d54a4f 100644
+--- a/sensor_and_db/supabase_setup.sql
++++ b/sensor_and_db/supabase_setup.sql
+@@ -88,4 +88,56 @@ alter view hourly_entries set (security_invoker = on);
+ -- values ('door-01', 1, '14.5995, 120.9842')
+ -- on conflict (device_id) do update
+ --   set location_id = excluded.location_id, location = excluded.location;
+- 
+\ No newline at end of file
++ 
++-- 5. Hourly forecasts written by the forecast job ------------------------------
++-- Filled once an hour by forecast/forecast_next_hour.py (GitHub Actions), which
++-- connects with the service-role key. The service role skips row-level security,
++-- so no insert/update policy is needed, and the device's anon key cannot write here.
++-- One row per device and forecast hour; a later run replaces an earlier one.
++create table if not exists forecasts (
++  device_id                text        not null,
++  target_hour              timestamptz not null,   -- start of the forecast hour
++  target_hour_local        timestamp   not null,   -- same hour in Asia/Manila time
++  horizon_hours            integer     not null,   -- 1 = the hour in progress, 2 = the next one
++  issued_at                timestamptz not null default now(),
++  method                   text        not null
++    check (method in ('sarimax', 'sarimax_short_history', 'demo_melbourne')),
++  is_demo                  boolean     not null,   -- true: Melbourne replay, not your door
++  low_confidence           boolean     not null,   -- true: demo, short history
++  history_hours            integer     not null,   -- door hours available to the model
++  last_observed_hour_local timestamp,
++  is_open_hour             boolean     not null,
++  forecast_count           real        not null,   -- expected entries in the hour
++  lo80                     real        not null,   -- 80% range, lower end
++  hi80                     real        not null,   -- 80% range, upper end
++  ingredient               text,
++  ingredient_unit          text,
++  prepare_amount           real,                   -- "prepare this much", from hi80
++  ingredient_placeholder   boolean     not null default true,
++  temperature_c            real,                   -- Open-Meteo forecast for the hour
++  precipitation_mm         real,
++  weather_code             integer,
++  params_source            text,                   -- where the model parameters came from
++  model_version            text,
++  note                     text,
++  primary key (device_id, target_hour)
++);
++
++create index if not exists forecasts_target_hour_idx on forecasts (target_hour desc);
++
++alter table forecasts enable row level security;
++
++-- Signed-in dashboard users may read forecasts. Nobody but the service role can write.
++drop policy if exists "signed-in users can read forecasts" on forecasts;
++create policy "signed-in users can read forecasts"
++  on forecasts for select
++  to authenticated
++  using (true);
++
++-- If the dashboard will read with the public (anon) key instead of a login, run this too.
++-- Forecasts then become readable by anyone who has that key, including the ESP32's.
++-- drop policy if exists "anyone can read forecasts" on forecasts;
++-- create policy "anyone can read forecasts"
++--   on forecasts for select
++--   to anon
++--   using (true);
+-- 
+2.43.0
+
